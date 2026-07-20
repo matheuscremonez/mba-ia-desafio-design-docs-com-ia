@@ -77,12 +77,13 @@ A primeira meta vem diretamente da expectativa dos clientes. As metas de 100% ex
 | PRD-FR-05 | Permitir rotação do secret, mantendo o anterior válido por 24 horas. |
 | PRD-FR-06 | Criar um evento somente quando o novo status estiver no filtro de algum endpoint ativo do cliente. |
 | PRD-FR-07 | Entregar evento `order.status_changed` com identificação, timestamp e resumo do pedido. |
-| PRD-FR-08 | Assinar cada entrega com HMAC-SHA256 e incluir headers de evento, endpoint e envio. |
-| PRD-FR-09 | Retentar entregas malsucedidas conforme a política progressiva e aplicar timeout de dez segundos. |
-| PRD-FR-10 | Mover eventos esgotados para DLQ persistida com payload, motivo e timestamp. |
-| PRD-FR-11 | Permitir replay manual da DLQ somente a usuários `ADMIN`, registrando o autor. |
-| PRD-FR-12 | Exibir as 100 entregas mais recentes de um endpoint, incluindo sucesso/falha, payload, resposta e duração. |
-| PRD-FR-13 | Manter o mesmo `event_id` em tentativas e replay para permitir deduplicação. |
+| PRD-FR-08 | Assinar cada entrega com HMAC-SHA256 usando o secret exclusivo do endpoint. |
+| PRD-FR-09 | Incluir headers de identificação do evento, endpoint e instante do envio. |
+| PRD-FR-10 | Retentar entregas malsucedidas conforme a política progressiva. |
+| PRD-FR-11 | Mover eventos esgotados para DLQ persistida com payload, motivo e timestamp. |
+| PRD-FR-12 | Permitir replay manual da DLQ somente a usuários `ADMIN`, registrando o autor. |
+| PRD-FR-13 | Exibir as 100 entregas mais recentes de um endpoint, incluindo sucesso/falha, payload, resposta e duração. |
+| PRD-FR-14 | Manter o mesmo `event_id` em tentativas e replay para permitir deduplicação. |
 
 ## Requisitos não funcionais
 
@@ -97,6 +98,7 @@ A primeira meta vem diretamente da expectativa dos clientes. As metas de 100% ex
 | PRD-NFR-07 | Preservar ordenação por pedido apenas no cenário inicial de worker único. |
 | PRD-NFR-08 | Não registrar secrets, assinaturas ou payload integral em logs operacionais. |
 | PRD-NFR-09 | Reutilizar MySQL, Prisma, Zod, Pino, JWT, `AppError` e middleware existentes. |
+| PRD-NFR-10 | Interromper chamadas HTTP que não respondam em dez segundos e tratá-las como falha retentável. |
 
 ## Decisões e trade-offs principais
 

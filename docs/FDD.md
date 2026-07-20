@@ -44,7 +44,8 @@ Este FDD detalha uma implementação proposta a partir das decisões da reunião
 | `WebhookController` | Expor CRUD, rotação, histórico e replay |
 | `WebhookService` | Regras de cadastro, rotação e consulta |
 | `WebhookRepository` | Persistência fora da transação de pedidos |
-| `publishWebhookEvent(tx, ...)` | Filtrar destinos, renderizar snapshots e inserir na outbox usando a transação recebida |
+| `OrderStatusChangedPublisher` | Port funcional estreito, injetado em `OrderService`, que recebe a transação e os dados da mudança sem expor o repository de webhooks |
+| `publishWebhookEvent(tx, ...)` | Implementação do port: filtrar destinos, renderizar snapshots e inserir na outbox usando a transação recebida |
 | `WebhookProcessor` | Reservar pendências, assinar, enviar e registrar resultado |
 | `src/worker.ts` | Bootstrap, polling e encerramento do processo separado |
 
@@ -53,7 +54,7 @@ Este FDD detalha uma implementação proposta a partir das decisões da reunião
 | Entidade | Campos essenciais e finalidade |
 |---|---|
 | `WebhookEndpoint` | UUID, `customerId`, URL HTTPS, secret atual, secret anterior e expiração, status ativo, filtros de `OrderStatus`, timestamps |
-| `WebhookOutbox` | UUID/event ID, endpoint, pedido, payload JSON, estado, tentativas, `nextAttemptAt`, timestamps; índices por `(status, nextAttemptAt, createdAt)` |
+| `WebhookOutbox` | UUID/event ID, endpoint, pedido, payload JSON, estado, tentativas, `nextAttemptAt`, `claimToken`, `claimedAt`, timestamps; índices por `(status, nextAttemptAt, createdAt)` e `claimToken` |
 | `WebhookDelivery` | UUID, evento, endpoint, tentativa, status HTTP, sucesso/falha, resposta limitada, duração, erro e timestamp |
 | `WebhookDeadLetter` | UUID, evento original, endpoint, payload, motivo final, total de tentativas e timestamp |
 
@@ -75,7 +76,7 @@ Secrets nunca devem aparecer em respostas de listagem, histórico ou logs. O val
 2. Carrega e valida o pedido e a transição usando as regras atuais.
 3. Executa débito ou reposição de estoque quando aplicável.
 4. Atualiza `orders` e cria `order_status_history`.
-5. Chama `publishWebhookEvent(tx, order, fromStatus, toStatus)` antes do commit.
+5. Chama o port `OrderStatusChangedPublisher`, ligado a `publishWebhookEvent(tx, order, fromStatus, toStatus)` em `src/app.ts`, antes do commit.
 6. A operação consulta endpoints ativos do `customerId` cujo filtro contenha `toStatus`.
 7. Para cada destino, gera um UUID, renderiza o snapshot e verifica que o JSON serializado não excede 64 KB.
 8. Insere uma linha pendente por endpoint na outbox. Sem destino interessado, não insere nada.
@@ -84,12 +85,28 @@ Secrets nunca devem aparecer em respostas de listagem, histórico ou logs. O val
 ### Processamento pelo worker
 
 1. `src/worker.ts` cria seu próprio `PrismaClient` com a mesma `DATABASE_URL`.
-2. A cada dois segundos, busca um lote pequeno com estado pendente e `nextAttemptAt <= now()`, ordenado por `createdAt`.
-3. Reserva os registros para evitar que o mesmo ciclo os processe duas vezes.
-4. Para cada evento, serializa exatamente o snapshot persistido, calcula HMAC-SHA256 e envia com timeout de dez segundos.
-5. Resposta `2xx` é sucesso; registra delivery e marca o evento entregue.
-6. Timeout, erro de rede ou resposta fora de `2xx` registra uma tentativa malsucedida e agenda retry.
-7. Logs e métricas são emitidos sem payload completo nem secrets.
+2. O loop é sequencial: executa `await processBatch()` e somente após seu término aguarda dois segundos. Não usa `setInterval`, evitando ciclos sobrepostos dentro do mesmo processo.
+3. No início de cada ciclo, devolve a `PENDING` claims `PROCESSING` cuja lease expirou. A duração da lease deve superar o pior tempo previsto do lote e pode ser renovada enquanto o processamento avança.
+4. Gera um `claimToken` UUID e executa uma transação curta que faz o claim atômico do lote mais antigo elegível, alterando `PENDING` para `PROCESSING` e preenchendo `claimToken` e `claimedAt`.
+5. A transação seleciona os registros pelo `claimToken` e confirma imediatamente. As chamadas HTTP nunca acontecem enquanto locks do banco estão abertos.
+6. Para cada evento reservado, serializa exatamente o snapshot persistido, calcula HMAC-SHA256 e envia com timeout de dez segundos.
+7. Resposta `2xx` registra delivery e marca o evento entregue, limpando os campos de claim.
+8. Timeout, erro de rede ou resposta fora de `2xx` registra uma tentativa malsucedida, agenda retry e limpa os campos de claim.
+9. Logs e métricas são emitidos sem payload completo nem secrets.
+
+O claim pode ser implementado no MySQL com um `UPDATE` atômico, ordenado e limitado, seguido de leitura pelo token dentro da mesma transação:
+
+```sql
+UPDATE webhook_outbox
+SET status = 'PROCESSING', claim_token = :claimToken, claimed_at = NOW()
+WHERE status = 'PENDING' AND next_attempt_at <= NOW()
+ORDER BY created_at
+LIMIT :batchSize;
+
+SELECT * FROM webhook_outbox WHERE claim_token = :claimToken;
+```
+
+O predicado pelo estado impede que dois processos reivindiquem a mesma linha. `claimToken` identifica exatamente o lote adquirido, e `claimedAt` permite recuperar trabalho abandonado após crash. Esse mecanismo protege reinício e sobreposição acidental, sem declarar suporte a escala horizontal ou ordering com múltiplos workers.
 
 ### Retry e DLQ
 
@@ -283,6 +300,8 @@ Body:
 
 O HMAC é calculado sobre os bytes exatos do body. Durante as 24 horas de grace period, `X-Signature` carrega os digests produzidos pelo secret atual e pelo anterior, separados por vírgula; o consumidor aceita a requisição se qualquer um validar. Depois desse prazo, somente o digest atual é enviado. Qualquer `2xx` confirma a tentativa; demais status, timeout e erro de rede são falhas retentáveis. O consumidor deve deduplicar por `event_id` e buscar detalhes adicionais em `GET /api/v1/orders/:id`.
 
+Como orientação de implementação para consumidores, cada digest deve ser comparado em tempo constante — por exemplo, `crypto.timingSafeEqual` no Node.js ou `hmac.compare_digest` no Python — após validar que os valores comparados tenham o mesmo tamanho. Essa recomendação de segurança não altera o contrato nem cria novo requisito funcional para o OMS.
+
 ## Matriz de erros
 
 | Código | HTTP | Quando ocorre | Tratamento |
@@ -304,6 +323,8 @@ O HMAC é calculado sobre os bytes exatos do body. Durante as 24 horas de grace 
 - **Timeout:** abortar cada chamada após dez segundos.
 - **Retry:** cinco retentativas com `1m/5m/30m/2h/12h`, sujeitas à confirmação indicada no RFC.
 - **Backoff persistido:** `nextAttemptAt` permite reiniciar o worker sem perder agenda.
+- **Claim atômico:** `claimToken` e mudança para `PROCESSING` impedem reserva concorrente do mesmo item.
+- **Lease recuperável:** `claimedAt` permite reenfileirar trabalho abandonado após crash.
 - **DLQ:** falhas permanentes preservadas para diagnóstico e replay.
 - **At-least-once:** repetir o mesmo `event_id` em tentativas e replay.
 - **Filtro antecipado:** não criar outbox se nenhum endpoint deseja aquele status.
@@ -334,10 +355,10 @@ Propagar um identificador de correlação do request de mudança para a outbox e
 
 | Caminho real | Integração prevista |
 |---|---|
-| `src/modules/orders/order.service.ts` | Estender `changeStatus` para chamar `publishWebhookEvent(tx, ...)` antes do commit, preservando estoque e histórico na mesma transação. |
+| `src/modules/orders/order.service.ts` | Estender `changeStatus` para receber um port funcional `OrderStatusChangedPublisher` e chamá-lo antes do commit, preservando estoque e histórico na mesma transação sem depender do repository de webhooks. |
 | `src/modules/orders/order.status.ts` | Reutilizar `OrderStatus` e as transições existentes; filtros de webhook aceitam esses mesmos estados. |
 | `src/modules/orders/order.schemas.ts` | Seguir o padrão Zod para params, body e query dos novos contratos. |
-| `src/app.ts` | Construir repository/service/controller de webhooks ao lado dos módulos atuais. |
+| `src/app.ts` | Construir repository/service/controller de webhooks e injetar a implementação `publishWebhookEvent` como `OrderStatusChangedPublisher` ao criar `OrderService`. |
 | `src/routes/index.ts` | Registrar `/webhooks` e `/admin/webhooks` sob o prefixo `/api/v1`. |
 | `src/middlewares/auth.middleware.ts` | Aplicar `authenticate` ao CRUD e `requireRole('ADMIN')` ao replay. |
 | `src/middlewares/validate.middleware.ts` | Validar URL HTTPS, UUIDs, filtros e paginação com o middleware existente. |
@@ -391,6 +412,8 @@ Propagar um identificador de correlação do request de mudança para a outbox e
 - [ ] Payload contém os campos e headers especificados, não inclui itens e respeita 64 KB.
 - [ ] Assinatura HMAC-SHA256 valida com o secret atual e, por 24 horas, com o anterior.
 - [ ] Retry sobrevive a reinício e eventos esgotados chegam à DLQ.
+- [ ] Ciclos de polling não se sobrepõem e claims concorrentes não reservam o mesmo evento.
+- [ ] Evento deixado em `PROCESSING` por crash volta a ser elegível após a expiração da lease.
 - [ ] Replay só aceita role `ADMIN` e registra o autor.
 - [ ] Tentativas do mesmo evento usam o mesmo `X-Event-Id`.
 - [ ] CRUD e histórico seguem autenticação, validação e envelope de erros existentes.
