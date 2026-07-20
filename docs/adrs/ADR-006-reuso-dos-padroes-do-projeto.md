@@ -14,6 +14,8 @@ Implementar conceitualmente a feature como `src/modules/webhooks/`, seguindo a o
 
 O worker terá entrada própria, mas reutilizará `createPrismaClient`, configuração de ambiente e logger.
 
+`OrderService` não receberá o repository de webhooks. A composição em `src/app.ts` injetará um port funcional estreito, `OrderStatusChangedPublisher`, cuja implementação será `publishWebhookEvent(tx, ...)`. Assim, o módulo de pedidos conhece apenas a operação necessária e continua compartilhando o `Prisma.TransactionClient` da mudança de status.
+
 ## Alternativas Consideradas
 
 - **Criar arquitetura e bibliotecas exclusivas para webhooks:** descartada por inconsistência e custo operacional.
@@ -31,6 +33,7 @@ O worker terá entrada própria, mas reutilizará `createPrismaClient`, configur
 
 - O módulo herda limitações dos padrões atuais.
 - A composição de controllers e rotas precisará ser ampliada.
+- A composição também precisará fornecer o publisher ao construir `OrderService`.
 - O processo separado precisa criar seu próprio `PrismaClient` e encerrá-lo corretamente.
 
 ## Fontes

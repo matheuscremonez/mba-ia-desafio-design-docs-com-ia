@@ -70,12 +70,13 @@ fonte e itens da reunião que foram descartados mas aparecem como escopo.
 
 ## Iterações e ajustes
 
-Foram realizados quatro ciclos principais:
+Foram realizados cinco ciclos principais:
 
 1. **Inventário e fronteiras:** a primeira organização misturava fatos de produto, decisões e detalhes técnicos. O conteúdo foi redistribuído para manter o PRD em produto, o RFC em arquitetura e o FDD em implementação.
 2. **ADRs e código real:** decisões genéricas foram refinadas com pontos concretos como `OrderService.changeStatus`, `Prisma.TransactionClient`, `requireRole`, `AppError` e Pino.
 3. **Contratos e ambiguidade:** ao detalhar o retry, foi identificada uma inconsistência na reunião entre “cinco tentativas” e cinco intervalos de backoff. Em vez de ocultá-la, o RFC registra a questão e o FDD declara a interpretação proposta para revisão.
 4. **Auditoria de rastreabilidade:** requisitos, contratos, alternativas e integrações foram comparados com o tracker; fontes genéricas foram substituídas por timestamps e caminhos verificáveis.
+5. **Revisão técnica independente:** uma segunda análise por IA identificou pontos de refinamento no claim do worker, no acoplamento entre pedidos e webhooks e em itens compostos do tracker. O FDD passou a definir claim atômico com lease recuperável e port funcional injetado; PRD e tracker foram granularizados para manter uma fonte precisa por afirmação.
 
 ## Como navegar a entrega
 
